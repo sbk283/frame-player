@@ -7,7 +7,7 @@ exe 빌드: build.ps1
 import ctypes, ctypes.wintypes, json, os, queue, re, struct, sys, threading, time, tkinter as tk, winreg
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
-VERSION = '1.0.0'  # build.ps1이 이 값을 읽어 릴리즈 파일 이름에 씀
+VERSION = '1.0.1'  # build.ps1이 이 값을 읽어 릴리즈 파일 이름에 씀
 HERE = getattr(sys, '_MEIPASS', os.path.dirname(os.path.abspath(__file__)))
 os.environ['PATH'] = HERE + os.pathsep + os.environ['PATH']
 import mpv  # noqa: E402  libmpv-2.dll을 PATH에서 찾으므로 위 줄 다음에 import

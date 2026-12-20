@@ -52,7 +52,7 @@ pip install python-mpv pyinstaller
 .\build.ps1
 ```
 
-`build.ps1`이 재생 엔진(`libmpv-2.dll`)을 공식 빌드에서 받아 지문(SHA256)을 확인한 뒤 exe와 릴리즈 zip을 만듭니다.
+`build.ps1`이 재생 엔진(`libmpv-2.dll`)과 Vulkan 로더(`vulkan-1.dll`)를 공식 배포처에서 받아 지문(SHA256)을 확인한 뒤 exe와 릴리즈 zip을 만듭니다.
 개발 중에는 `python frameplayer.py [영상파일]`로 바로 실행할 수 있습니다.
 
 자체검사: `python frameplayer.py --selftest <영상파일>` (같은 폴더에 영상 2개 이상, 검사용 창이 잠깐 뜹니다)
@@ -63,5 +63,6 @@ pip install python-mpv pyinstaller
 
 - [mpv / libmpv](https://github.com/mpv-player/mpv) (GPL-2.0 이상) — 윈도우 빌드: [shinchiro/mpv-winbuild-cmake](https://github.com/shinchiro/mpv-winbuild-cmake/releases/tag/20261210) `20261210`.
   이 빌드에는 [FFmpeg](https://ffmpeg.org/)와 x264 등 GPL 라이브러리가 들어 있으며, 각 소스는 위 저장소의 빌드 스크립트에 적힌 곳에서 받을 수 있습니다.
+- [Vulkan 로더](https://github.com/KhronosGroup/Vulkan-Loader) (Apache-2.0) — LunarG Vulkan Runtime `1.4.370.0`, [VulkanRT-License.txt](VulkanRT-License.txt)
 - [python-mpv](https://github.com/jaseg/python-mpv) (GPL-2.0 이상 또는 LGPL-2.1 이상)
 - [Python](https://www.python.org/) (PSF 라이선스), Tcl/Tk (BSD 계열), [PyInstaller](https://pyinstaller.org/) 실행 부분 (GPL-2.0 + 배포 예외)

@@ -4,7 +4,8 @@ build/
 *.zip
 *.spec
 __pycache__/
-# 재생 엔진: 118MB라 저장소에 못 올림, build.ps1이 공식 빌드에서 받아 옴
+# 재생 엔진·Vulkan 로더: 118MB라 저장소에 못 올림, build.ps1이 공식 배포처에서 받아 옴
 libmpv-2.dll
+vulkan-1.dll
 # 개인 설정·이어 보기 기록
 data/
