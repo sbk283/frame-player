@@ -13,9 +13,9 @@ function Get-Dep($Name, $Url, $Member, $Hash) {
     New-Item -ItemType Directory $dl | Out-Null
     $ProgressPreference = 'SilentlyContinue'
     Invoke-WebRequest $Url -OutFile "$dl\pkg"
-    tar -xf "$dl\pkg" -C $dl $Member
-    if ((Get-FileHash "$dl\$Member" -Algorithm SHA256).Hash -ne $Hash) { throw "내려받은 $Name 의 지문이 다릅니다" }
-    Move-Item "$dl\$Member" .
+    if ($Member) { tar -xf "$dl\pkg" -C $dl $Member; $f = "$dl\$Member" } else { $f = "$dl\pkg" }  # 압축이 아니면 받은 파일 그대로
+    if ((Get-FileHash $f -Algorithm SHA256).Hash -ne $Hash) { throw "내려받은 $Name 의 지문이 다릅니다" }
+    Move-Item $f $Name
     Remove-Item -Recurse -Force $dl
 }
 # 재생 엔진 libmpv (shinchiro 빌드)
@@ -24,6 +24,9 @@ Get-Dep libmpv-2.dll 'https://github.com/shinchiro/mpv-winbuild-cmake/releases/d
 # libmpv가 시작할 때 꼭 찾는 Vulkan 로더 (그래픽 드라이버가 없는 PC엔 없어서 같이 넣음)
 Get-Dep vulkan-1.dll 'https://sdk.lunarg.com/sdk/download/1.4.370.0/windows/VulkanRT-X64-1.4.370.0-Components.zip' `
     'VulkanRT-X64-1.4.370.0-Components/x64/vulkan-1.dll' '9498883131FF5CF0519700BDCDA52713C917B2355CC277AF8FADE5FD2FE45969'
+# 유튜브 등 사이트 링크 열기 (프로그램이 못 열면 스스로 최신판으로 바꿈: yt-dlp -U)
+Get-Dep yt-dlp.exe 'https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.12/yt-dlp.exe' `
+    '' '4ECF269CF8D492DF9A1E5C8B52658A2B531BB18CB7739045229707FA3D8C76B6'
 
 $data = 'dist\FramePlayer\data'
 $keep = Join-Path $env:TEMP 'FramePlayer-data-backup'
@@ -33,7 +36,7 @@ if (Test-Path $data) {  # 다시 빌드해도 내 설정·이어 보기 기록�
 }
 $ErrorActionPreference = 'Continue'  # PyInstaller는 진행 메시지를 stderr로 씀
 python -m PyInstaller --noconfirm --windowed --name FramePlayer --icon icon.ico `
-    --add-binary "libmpv-2.dll;." --add-binary "vulkan-1.dll;." --add-data "resume.lua;." --add-data "icon.ico;." `
+    --add-binary "libmpv-2.dll;." --add-binary "vulkan-1.dll;." --add-data "resume.lua;." --add-data "icon.ico;." --add-data "yt-dlp.exe;." `
     --exclude-module PIL --exclude-module numpy frameplayer.py  # PIL은 자체검사 스크린샷에만 씀
 $built = $LASTEXITCODE
 if (Test-Path $keep) { Move-Item $keep $data }

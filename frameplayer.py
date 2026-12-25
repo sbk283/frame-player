@@ -4,15 +4,17 @@
           (같은 폴더에 영상 2개 이상. --input 은 실제 마우스·키 입력과 클립보드까지 검사: 쓰는 중엔 돌리지 말 것)
 exe 빌드: build.ps1
 """
-import ctypes, ctypes.wintypes, json, os, queue, re, struct, sys, threading, time, tkinter as tk, winreg
+import ctypes, ctypes.wintypes, json, os, queue, re, struct, sys, threading, time, tkinter as tk, urllib.parse, winreg
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
-VERSION = '1.0.1'  # build.ps1이 이 값을 읽어 릴리즈 파일 이름에 씀
+VERSION = '1.1.0'  # build.ps1이 이 값을 읽어 릴리즈 파일 이름에 씀
 HERE = getattr(sys, '_MEIPASS', os.path.dirname(os.path.abspath(__file__)))
 os.environ['PATH'] = HERE + os.pathsep + os.environ['PATH']
 import mpv  # noqa: E402  libmpv-2.dll을 PATH에서 찾으므로 위 줄 다음에 import
 
 OLD_APPDIR = os.path.join(os.environ.get('APPDATA', HERE), 'FramePlayer')  # 예전 버전의 저장 위치
+YTDLP = os.path.join(HERE, 'yt-dlp.exe')  # 유튜브 등 사이트 주소 → 영상 주소 (mpv가 PATH에서 찾아 씀)
+YTDL_FORMAT = 'bv*[height<=1080]+ba/b[height<=1080]/bv*+ba/b'  # 사이트 영상은 1080p까지: 4K는 프레임 이동이 느려짐
 
 
 def data_dir(base=None):
@@ -35,7 +37,8 @@ VIDEO_EXT = ('.mp4', '.mkv', '.avi', '.mov', '.wmv', '.flv', '.webm', '.m4v', '.
 SUB_EXT = '*.srt *.smi *.ass *.ssa *.vtt *.sub *.sup *.idx'
 BG, HOVER, FG, DIM, ACCENT = '#181818', '#333333', '#eeeeee', '#9a9a9a', '#ff6a3d'
 UI, ICON, MONO = ('Malgun Gothic', 10), ('Segoe UI Symbol', 12), ('Consolas', 11)
-IDLE = '영상을 여기로 끌어다 놓거나, 화면을 클릭해서 여세요\n오른쪽 클릭: 메뉴 · F5: 환경 설정 · F1: 단축키'
+IDLE = ('영상을 여기로 끌어다 놓거나, 화면을 클릭해서 여세요\n유튜브 등 동영상 링크는 복사한 뒤 Ctrl+V\n'
+        '오른쪽 클릭: 메뉴 · F5: 환경 설정 · F1: 단축키')
 
 # ---- 환경 설정: PotPlayer 환경 설정(F5)의 이름과 기본 동작을 따름 ----
 ONTOP = {'never': '사용 안 함', 'always': '항상 위에', 'playing': '재생 시 항상 위에', 'fullscreen': '전체 화면 시 항상 위에'}
@@ -103,6 +106,10 @@ READ_BACK = ('brightness', 'contrast', 'saturation', 'hue', 'sub_pos', 'sub_bold
 def o(cmd, text, bar=False):
     """mpv 기본 화면 메시지는 영어라서 끄고(no-osd) 한글 메시지를 대신 띄움. bar=True면 음량 막대는 남김."""
     return f'{"osd-bar" if bar else "no-osd"} {cmd}; show-text "{text}"'
+
+
+def is_url(s):
+    return re.match(r'[a-z][a-z0-9+.-]*://', s or '', re.I) is not None
 
 
 def yn(prop, on, off):
@@ -204,7 +211,8 @@ def keymap(c):
         ('파일 · 기타', [
             ('Ctrl+o', m + 'open', ('Ctrl+O, F3', '파일 열기')), ('F3', m + 'open', None),
             ('F2', m + 'open-folder', ('F2', '폴더 열기')),
-            ('Ctrl+u', m + 'open-url', ('Ctrl+U', '주소 열기')),
+            ('Ctrl+u', m + 'open-url', ('Ctrl+U', '주소(링크) 열기: 유튜브 등 사이트 주소도 됨')),
+            ('Ctrl+v', m + 'paste', ('Ctrl+V', '복사해 둔 동영상 링크 바로 열기')),
             ('Ctrl+y', m + 'menu-recent', ('Ctrl+Y', '최근 파일')),
             ('F4', 'stop', ('F4', '닫기')),
             ('F5', m + 'settings', ('F5', '환경 설정')),
@@ -424,6 +432,7 @@ class App:
     def __init__(self, root, cfg_file):
         self.root, self.cfg_file, self.cfg = root, cfg_file, load_cfg(cfg_file)
         self.fs, self.path, self.closed, self.q = False, '', False, queue.Queue()
+        self.shown_title, self.loading, self.load_error, self.ytdl_updated = '', '', '', False
         self.topmost, self.prev_speed, self.ab_saved, self.fit_pending, self.play_ticks = False, None, None, None, 0
         self.dlg = self.helpw = self.menu = self.resume_dlg = self.export_dlg = self.export = None
         root.title('프레임 플레이어')
@@ -457,6 +466,7 @@ class App:
         self.tipl.pack()
 
         self.btn(row, '열기', 'Ctrl+o', '파일 열기 (Ctrl+O) · 영상을 화면에 끌어다 놓아도 됩니다', font=UI)
+        self.btn(row, '링크', 'Ctrl+u', '동영상 링크 열기 (Ctrl+U) · 유튜브 등 · 링크를 복사해 두고 Ctrl+V로 바로 열어도 됩니다', font=UI)
         self.btn(row, '⏮', 'PGUP', '이전 파일 (PgUp)')
         self.btn(row, '⏪', 'LEFT', '뒤로 (←) · Ctrl/Shift/Ctrl+Alt+← 더 길게')
         self.btn(row, '◀ 1F', 'd', '이전 프레임 (D) · 탐색바 위에서 휠')
@@ -500,7 +510,7 @@ class App:
             input_default_bindings=False, osd_font='Malgun Gothic', osd_font_size=30,
             screenshot_template='%F_%wH-%wM-%wS.%wT', watch_later_dir=watch_later,
             watch_later_options='start',  # 이어 보기는 위치만 (음량·속도는 파일마다 안 바뀌게)
-            scripts=os.path.join(HERE, 'resume.lua'))
+            scripts=os.path.join(HERE, 'resume.lua'), ytdl_format=YTDL_FORMAT)
         for k in MPV_OPT:
             self.apply(k)
         if self.cfg['remember_volume']:
@@ -510,6 +520,8 @@ class App:
         self.p.register_message_handler('fp', lambda *a: self.q.put(tuple(x.decode() for x in a)))
         for ev in ('file-loaded', 'video-reconfig'):  # 파일을 열 때마다 / 영상 크기가 정해졌을 때
             self.p.event_callback(ev)(lambda e, ev=ev: self.q.put((ev,)))
+        # 열기 실패 (4 = 오류). 종료 사유는 콜백 안에서만 읽을 수 있음
+        self.p.event_callback('end-file')(lambda e: e.data.reason == 4 and self.q.put(('load-failed',)))
         try:  # 한글 입력 상태여도 단축키가 먹도록 IME 끔
             ctypes.windll.imm32.ImmAssociateContextEx(int(root.wm_frame(), 16), None, 1)
         except Exception:
@@ -589,7 +601,7 @@ class App:
     def on_msg(self, cmd, *args):
         p = self.p
         {'load': lambda: self.load(args[0]), 'open': self.open, 'open-folder': self.open_folder,
-         'open-url': self.open_url, 'open-sub': self.open_sub,
+         'open-url': self.open_url, 'paste': self.paste, 'load-failed': self.load_failed, 'open-sub': self.open_sub,
          'next': lambda: self.sibling(1), 'prev': lambda: self.sibling(-1),
          'goto': self.goto, 'speed-toggle': self.speed_toggle, 'ab-toggle': self.ab_toggle,
          'end-action': lambda: self.cycle('end_action', END_ACTION, '재생 완료 동작'),
@@ -610,10 +622,39 @@ class App:
         # 새 파일에만 적용되는 옵션으로: 바꾸기 전 파일이 잠깐 재생돼 이어 보기 위치가 밀리는 일 없음.
         # 이어 보기를 물어볼 때는 일단 멈춘 채로 열고, 답을 들은 뒤 재생
         ask = self.cfg['resume'] == 'ask'
+        self.loading, self.load_error = path, ''
+        if is_url(path):  # 사이트 주소는 영상 주소를 알아내는 데 몇 초 걸림
+            self.p.show_text('링크를 여는 중...', 30000)
         self.p.loadfile(path, pause='yes' if ask or not self.cfg['autoplay'] else 'no')
+
+    def load_failed(self):
+        url = self.loading
+        direct = os.path.splitext(urllib.parse.urlparse(url).path)[1].lower() in VIDEO_EXT  # 영상 파일 주소는 yt-dlp와 무관
+        if is_url(url) and not direct and not self.ytdl_updated and os.path.isfile(YTDLP):
+            # 사이트가 바뀌면 yt-dlp가 낡아서 못 여는 일이 잦음: 한 번만 최신으로 바꾸고 다시 시도
+            self.ytdl_updated = True
+            self.p.show_text('열지 못해서 yt-dlp를 최신으로 바꾸고 다시 시도합니다...', 120000)
+
+            def update():
+                import subprocess
+                try:
+                    subprocess.run([YTDLP, '-U'], capture_output=True, timeout=120, creationflags=0x08000000)
+                except Exception:
+                    pass
+                self.q.put(('call', lambda: self.loading == url and self.load(url)))  # 그동안 다른 영상을 열었으면 그대로 둠
+            threading.Thread(target=update, daemon=True).start()
+            return
+        self.load_error = '영상을 열지 못했습니다' + (' (링크와 인터넷 연결을 확인하세요)' if is_url(url) else '')
+        if not self.p.path:
+            self.p.command('show-text', self.load_error + '\n\n' + IDLE, 10 ** 9, 0)
+
+    def name(self):  # 창 제목·팝업에 쓸 이름: 파일은 파일 이름, 링크는 영상 제목
+        path = self.p.path or ''
+        return urllib.parse.unquote(self.p.media_title or path) if is_url(path) else os.path.basename(path)
 
     def file_loaded(self):  # 파일을 열 때마다 (같은 파일을 다시 열어도)
         c = self.cfg
+        self.loading = ''  # 여기부터 나는 오류는 재생 중 오류 (열기 실패가 아니라 yt-dlp 갱신·다시 열기 안 함)
         self.fit_pending = None if c['window_size'] == 'keep' else float(c['window_size'])
         # 이전 영상에 대한 팝업이 새 영상에 적용되지 않게 닫음 (내보내는 중이면 내보내기 창은 진행 표시로 남김)
         if self.resume_dlg is not None and self.resume_dlg.winfo_exists():
@@ -639,7 +680,7 @@ class App:
         d.title('이어 보기')
         d.transient(self.root)
         d.resizable(False, False)
-        name = os.path.basename(self.p.path or '')
+        name = self.name()
         ttk.Label(d, text=f'{name}\n\n이전에 보던 위치가 있습니다: {fmt(pos)}\n어디서부터 재생할까요?',
                   justify='center', padding=(28, 18, 28, 8)).pack()
         bar = ttk.Frame(d, padding=(16, 6, 16, 16))
@@ -679,7 +720,7 @@ class App:
     def open(self):
         cur = self.p.path
         f = filedialog.askopenfilename(
-            parent=self.root, title='동영상 열기', initialdir=os.path.dirname(cur) if cur else None,
+            parent=self.root, title='동영상 열기', initialdir=os.path.dirname(cur) if cur and not is_url(cur) else None,
             filetypes=[('동영상', ' '.join('*' + x for x in VIDEO_EXT)), ('모든 파일', '*.*')])
         if f:
             self.load(f)
@@ -692,10 +733,25 @@ class App:
         elif d:
             self.p.show_text('이 폴더에는 동영상이 없습니다', 2000)
 
+    def clip_url(self):  # 클립보드에 복사해 둔 링크 (없으면 '')
+        try:
+            s = self.root.clipboard_get().strip()
+        except tk.TclError:
+            return ''
+        return s if is_url(s) and not any(c.isspace() for c in s) else ''
+
     def open_url(self):
-        url = simpledialog.askstring('주소 열기', '동영상 주소 (http, rtmp 등)', parent=self.root)
+        url = simpledialog.askstring('링크 열기', '동영상 주소 (유튜브 등 사이트 주소 또는 영상 파일 주소)',
+                                     initialvalue=self.clip_url(), parent=self.root)
         if url and url.strip():
             self.load(url.strip())
+
+    def paste(self):
+        url = self.clip_url()
+        if url:
+            self.load(url)
+        else:
+            self.p.show_text('복사해 둔 동영상 링크가 없습니다 (링크를 복사한 뒤 Ctrl+V)', 2500)
 
     def open_sub(self):
         f = filedialog.askopenfilename(parent=self.root, title='자막 열기', filetypes=[('자막', SUB_EXT), ('모든 파일', '*.*')])
@@ -859,7 +915,8 @@ class App:
             return s
         m.add_command(label='파일 열기...', accelerator='Ctrl+O', command=self.open)
         m.add_command(label='폴더 열기...', accelerator='F2', command=self.open_folder)
-        m.add_command(label='주소 열기...', accelerator='Ctrl+U', command=self.open_url)
+        m.add_command(label='링크 열기...', accelerator='Ctrl+U', command=self.open_url)
+        m.add_command(label='복사한 링크 열기', accelerator='Ctrl+V', command=self.paste)
         m.add_cascade(label='최근 파일', menu=self.recent_menu(m))
         m.add_command(label='닫기', accelerator='F4', command=lambda: k('F4'))
         m.add_separator()
@@ -1140,13 +1197,16 @@ class App:
         path, pos, dur = p.path, p.time_pos or 0, p.duration or 0
         if path != self.path:
             self.path, self.ab_saved = path, None  # \ 키가 이전 영상의 반복 구간을 되살리지 않게
-            self.root.title(f'{os.path.basename(path) or path} - 프레임 플레이어' if path else '프레임 플레이어')
             if path:
                 p.command('show-text', '', 1)
                 if os.path.isfile(path):  # 주소(URL)는 로그인 토큰이 들어 있을 수 있어 기록하지 않음
                     c['recent'] = [path] + [r for r in c['recent'] if r != path][:9]
             else:
-                p.command('show-text', IDLE, 10 ** 9, 0)  # OSD를 꺼도 안내는 보이게
+                p.command('show-text', (self.load_error + '\n\n' if self.load_error else '') + IDLE, 10 ** 9, 0)  # OSD를 꺼도 안내는 보이게
+        title = f'{self.name()} - 프레임 플레이어' if path else '프레임 플레이어'  # 링크는 영상 제목을 늦게 알게 됨
+        if title != self.shown_title:
+            self.shown_title = title
+            self.root.title(title)
         if self.export:
             self.export_progress()
         playing = bool(path) and not p.pause
@@ -1207,7 +1267,8 @@ class App:
             self.export_dlg.lift()
             return
         # 창을 연 때의 영상으로 고정 (다른 영상이 열리면 이 창은 닫힘)
-        src, src_dur, src_fps = p.path, p.duration, p.container_fps
+        src, src_dur, src_fps, src_name = p.path, p.duration, p.container_fps, self.name()
+        site = is_url(src) and p.stream_open_filename != src  # yt-dlp가 찾아 준 영상 (영상·소리가 따로라 ffmpeg로 못 자름)
         self.export_src = src
         d = self.export_dlg = tk.Toplevel(self.root)
         d.title('구간 내보내기')
@@ -1215,7 +1276,7 @@ class App:
         d.resizable(False, False)
         f = ttk.Frame(d, padding=16)
         f.pack(fill='both')
-        ttk.Label(f, text=os.path.basename(p.path)).grid(row=0, column=0, columnspan=3, sticky='w', pady=(0, 10))
+        ttk.Label(f, text=src_name).grid(row=0, column=0, columnspan=3, sticky='w', pady=(0, 10))
         a, b = p.ab_loop_a, p.ab_loop_b  # [ ]로 정한 구간, 없으면 현재 위치부터 끝까지
         a = a if isinstance(a, float) else (p.time_pos or 0)
         b = b if isinstance(b, float) else p.duration
@@ -1242,8 +1303,8 @@ class App:
         ttk.Radiobutton(f, text='정확히 자르기: 프레임 단위로 정확, 다시 인코딩 (H.264 고화질 mp4, 조금 느림)',
                         variable=mode, value='exact').grid(row=4, column=0, columnspan=3, sticky='w')
         ttk.Radiobutton(f, text='빠르게 자르기: 무손실·즉시, 키프레임 단위라 앞뒤가 조금 달라질 수 있음'
-                        + ('' if ff else '  (ffmpeg가 없어 사용 불가)'), variable=mode, value='copy',
-                        state='normal' if ff else 'disabled').grid(row=5, column=0, columnspan=3, sticky='w', pady=(2, 0))
+                        + ('  (사이트 영상은 사용 불가)' if site else '' if ff else '  (ffmpeg가 없어 사용 불가)'),
+                        variable=mode, value='copy', state='normal' if ff and not site else 'disabled').grid(row=5, column=0, columnspan=3, sticky='w', pady=(2, 0))
         ttk.Checkbutton(f, text='자막을 영상에 입히기 (정확히 자르기만)', variable=subs).grid(
             row=6, column=0, columnspan=3, sticky='w', pady=(6, 0))
         self.export_bar = ttk.Progressbar(f, length=460, maximum=100)
@@ -1260,11 +1321,16 @@ class App:
                 return update_info()
             if not 0 <= x < y <= (src_dur or 0) + 0.001:
                 return info.config(text='시작이 끝보다 앞이어야 하고, 영상 길이 안이어야 합니다')
-            stem, ext = os.path.splitext(os.path.basename(src))
+            if is_url(src):  # 링크: 영상 제목으로 이름, 저장 위치는 '동영상' 폴더
+                stem = re.sub(r'[\\/:*?"<>|\s]+', ' ', src_name).strip()[:80] or '영상'
+                ext = os.path.splitext(urllib.parse.urlparse(src).path)[1].lower()
+                ext, folder = ext if ext in VIDEO_EXT else '.mp4', os.path.join(os.path.expanduser('~'), 'Videos')
+            else:
+                (stem, ext), folder = os.path.splitext(os.path.basename(src)), os.path.dirname(src)
             ext = '.mp4' if mode.get() == 'exact' else ext
             out = filedialog.asksaveasfilename(
                 parent=d, title='내보낼 파일 이름', initialfile=f'{stem} {fmt(x)}-{fmt(y)}'.replace(':', '.') + ext,
-                initialdir=os.path.dirname(src) if os.path.isfile(src) else None, defaultextension=ext,
+                initialdir=folder if os.path.isdir(folder) else None, defaultextension=ext,
                 filetypes=[('동영상', '*' + ext)])
             if out:
                 self.start_export(src, x, y, mode.get() == 'exact', os.path.normpath(out), subs.get(), src_fps)
@@ -1301,7 +1367,8 @@ class App:
                 e = x['mpv'] = mpv.MPV(
                     o=tmp, start=str(a), end=str(end), ovc='libx264', ovcopts='crf=18,preset=veryfast',
                     oac='aac', oacopts='b=192k', hr_seek='yes', idle='no', keep_open='no', osd_level=0,
-                    resume_playback='no', sub_auto='fuzzy' if subs else 'no', sid='auto' if subs else 'no')
+                    resume_playback='no', sub_auto='fuzzy' if subs else 'no', sid='auto' if subs else 'no',
+                    ytdl_format=YTDL_FORMAT)  # 사이트 링크는 이 엔진도 yt-dlp로 같은 화질을 다시 찾음
                 # 종료 사유(0 = 정상 끝)는 콜백 안에서만 읽을 수 있어 바로 꺼내 넘김
                 e.event_callback('end-file')(lambda ev: self.q.put(('export-done', jid, ev.data.reason)))
                 e.loadfile(src)
@@ -1723,6 +1790,72 @@ def selftest(app, video, tmp, real_input):
     p.command('set', 'ab-loop-a', 'no')
     p.command('set', 'ab-loop-b', 'no')
 
+    # 링크로 열기·자르기: 이 PC 안에서만 도는 웹 서버로 (인터넷·yt-dlp 없이)
+    import functools, http.server
+
+    class Quiet(http.server.SimpleHTTPRequestHandler):
+        def log_message(self, *a):  # exe에는 stderr가 없음
+            pass
+
+        def send_head(self):  # 실제 웹 서버처럼 중간부터 받기(Range) 지원: 없으면 mp4를 못 엶
+            path, m = self.translate_path(self.path), re.match(r'bytes=(\d+)-(\d*)', self.headers.get('Range', ''))
+            if not m or not os.path.isfile(path):
+                return super().send_head()
+            size, a = os.path.getsize(path), int(m[1])
+            b = int(m[2]) if m[2] else size - 1
+            f = open(path, 'rb')
+            f.seek(a)
+            self.send_response(206)
+            for k, v in (('Content-Type', 'video/mp4'), ('Content-Range', f'bytes {a}-{b}/{size}'),
+                         ('Content-Length', str(b - a + 1)), ('Accept-Ranges', 'bytes')):
+                self.send_header(k, v)
+            self.end_headers()
+            return f
+
+        def handle(self):  # 플레이어가 받다가 끊는 건 정상
+            try:
+                super().handle()
+            except OSError:
+                pass
+    srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), functools.partial(Quiet, directory=os.path.dirname(video)))
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    url = f'http://127.0.0.1:{srv.server_port}/{urllib.parse.quote(os.path.basename(video))}'
+    try:
+        check('is_url', is_url(url) and is_url('https://youtu.be/x') and not is_url(video) and not is_url('C:/a.mp4'))
+        ui(lambda: (app.root.clipboard_clear(), app.root.clipboard_append(url)))
+        press('Ctrl+v', 1.5)
+        check(f'Ctrl+V 복사한 링크 열기 (제목 {app.root.title()!r})',
+              lambda: p.path == url and p.duration and app.root.title().startswith(os.path.basename(video)))
+        p.pause = True
+        p.command('seek', 0, 'absolute+exact')
+        time.sleep(0.5)
+        for _ in range(3):
+            press('f')
+        press('d', 1)
+        check(f'링크에서 다음 프레임 3번 → 이전 1번 = 2 (실제 {frame()})', frame() == 2)
+        out4 = os.path.join(tmp, '링크 구간.mp4')
+        ui(lambda: app.start_export(url, na / fps, nb / fps, True, out4), 0.2)
+        wait_export()
+        n4 = count_frames(out4) if os.path.isfile(out4) else 0
+        check(f'링크에서 정확히 자르기 → {n4}프레임 (기대 {nb - na + 1})', n4 == nb - na + 1 or (n4 is None and 1.5 < probe(out4) < 3))
+        app.ytdl_updated = True  # 검사에서는 yt-dlp 갱신(인터넷)을 하지 않음
+        app.q.put(('load', url + '-없음.mp4'))
+        for _ in range(150):  # 직접 못 열면 mpv가 yt-dlp로 한 번 더 시도해서 몇 초 걸림
+            if app.load_error:
+                break
+            time.sleep(0.1)
+        check(f'없는 링크는 실패 안내 ({app.load_error!r})', lambda: not p.path and '열지 못했습니다' in app.load_error)
+        ui(lambda: app.root.clipboard_clear())
+        press('Ctrl+v', 0.6)
+        check('복사한 링크가 없으면 Ctrl+V는 아무것도 안 엶', not p.path)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    app.q.put(('load', video))
+    time.sleep(1.5)
+    if app.resume_dlg is not None and app.resume_dlg.winfo_exists():
+        ui(lambda: app.resume_choose(False), 0.8)
+
     ui(lambda: app.set('end_action', 'next'))
     p.command('seek', -0.5, 'absolute+exact')
     p.pause = False
@@ -1879,7 +2012,7 @@ def main():
                 pass
     app = App(root, os.path.join(d, 'settings.json'))
     if args:
-        app.load(os.path.abspath(args[0]))
+        app.load(args[0] if is_url(args[0]) else os.path.abspath(args[0]))
     root.mainloop()
 
 

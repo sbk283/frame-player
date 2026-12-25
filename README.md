@@ -17,8 +17,10 @@
 - **1프레임 이동**: `D` / `F`, 또는 탐색바 위에서 마우스 휠. 현재 프레임 번호와 1/1000초 시간이 늘 보입니다.
 - **거의 모든 코덱**: H.264, H.265, AV1, VP9, ProRes, WMV, DivX 등 (mpv·FFmpeg 엔진). 하드웨어 가속 지원.
 - **팟플레이어 기본 단축키 약 80개**: 탐색, 속도, 구간 반복, 자막·소리 싱크, 명도·대비, 회전, 화면 비율 등. `F1`로 전체 목록.
+- **링크로 보기**: 유튜브 등 동영상 링크를 복사한 뒤 플레이어에서 `Ctrl+V` (또는 `링크` 버튼 · `Ctrl+U`).
+  1프레임 이동·구간 내보내기도 파일과 똑같이 됩니다. 사이트 영상은 1080p까지 받습니다 ([yt-dlp](https://github.com/yt-dlp/yt-dlp)).
 - **구간 내보내기** (`Alt+C`): `[` `]`로 정한 구간을 프레임 단위로 정확히 잘라 mp4로 저장.
-  PC에 ffmpeg가 있으면 무손실 빠른 자르기도 됩니다.
+  PC에 ffmpeg가 있으면 무손실 빠른 자르기도 됩니다 (사이트 영상 제외).
 - **현재 화면 캡처** (`Ctrl+E`) · **클립보드로 복사** (`Ctrl+C`)
 - **이어 보기**: 전에 보던 위치가 있으면 열 때 물어봅니다.
 - **항상 위에** (📌 버튼, `Ctrl+T`), 창 크기를 영상 해상도에 맞춤, 전체 화면
@@ -35,6 +37,7 @@
 | X / C / Z | 느리게 / 빠르게 / 기본·이전 속도 |
 | [ / ] / \ | 구간 반복 시작 / 끝 / 사용·해제 |
 | G | 시간 또는 `#프레임번호`로 이동 |
+| Ctrl+V · Ctrl+U | 복사한 링크 바로 열기 · 링크 입력해서 열기 |
 | Alt+C | 구간 내보내기 |
 | Ctrl+E / Ctrl+C | 화면 캡처 / 클립보드로 복사 |
 | Enter · 더블클릭 | 전체 화면 |
@@ -52,7 +55,7 @@ pip install python-mpv pyinstaller
 .\build.ps1
 ```
 
-`build.ps1`이 재생 엔진(`libmpv-2.dll`)과 Vulkan 로더(`vulkan-1.dll`)를 공식 배포처에서 받아 지문(SHA256)을 확인한 뒤 exe와 릴리즈 zip을 만듭니다.
+`build.ps1`이 재생 엔진(`libmpv-2.dll`)과 Vulkan 로더(`vulkan-1.dll`), yt-dlp를 공식 배포처에서 받아 지문(SHA256)을 확인한 뒤 exe와 릴리즈 zip을 만듭니다.
 개발 중에는 `python frameplayer.py [영상파일]`로 바로 실행할 수 있습니다.
 
 자체검사: `python frameplayer.py --selftest <영상파일>` (같은 폴더에 영상 2개 이상, 검사용 창이 잠깐 뜹니다)
@@ -64,5 +67,6 @@ pip install python-mpv pyinstaller
 - [mpv / libmpv](https://github.com/mpv-player/mpv) (GPL-2.0 이상) — 윈도우 빌드: [shinchiro/mpv-winbuild-cmake](https://github.com/shinchiro/mpv-winbuild-cmake/releases/tag/20261210) `20261210`.
   이 빌드에는 [FFmpeg](https://ffmpeg.org/)와 x264 등 GPL 라이브러리가 들어 있으며, 각 소스는 위 저장소의 빌드 스크립트에 적힌 곳에서 받을 수 있습니다.
 - [Vulkan 로더](https://github.com/KhronosGroup/Vulkan-Loader) (Apache-2.0) — LunarG Vulkan Runtime `1.4.370.0`, [VulkanRT-License.txt](VulkanRT-License.txt)
+- [yt-dlp](https://github.com/yt-dlp/yt-dlp) (Unlicense) `2026.12.12` — 사이트를 못 열면 프로그램이 `yt-dlp -U`로 최신판으로 바꿉니다.
 - [python-mpv](https://github.com/jaseg/python-mpv) (GPL-2.0 이상 또는 LGPL-2.1 이상)
 - [Python](https://www.python.org/) (PSF 라이선스), Tcl/Tk (BSD 계열), [PyInstaller](https://pyinstaller.org/) 실행 부분 (GPL-2.0 + 배포 예외)
