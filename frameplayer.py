@@ -7,18 +7,20 @@ exe 빌드: build.ps1
 import ctypes, ctypes.wintypes, json, math, os, queue, re, struct, sys, threading, time, tkinter as tk, urllib.parse, urllib.request, winreg
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
-VERSION = '1.2.0'  # build.ps1이 이 값을 읽어 릴리즈 파일 이름에 씀
+VERSION = '1.3.0'  # build.ps1이 이 값을 읽어 릴리즈 파일 이름에 씀
 HERE = getattr(sys, '_MEIPASS', os.path.dirname(os.path.abspath(__file__)))
 os.environ['PATH'] = HERE + os.pathsep + os.environ['PATH']
 import mpv  # noqa: E402  libmpv-2.dll을 PATH에서 찾으므로 위 줄 다음에 import
 
 OLD_APPDIR = os.path.join(os.environ.get('APPDATA', HERE), 'FramePlayer')  # 예전 버전의 저장 위치
 YTDLP = os.path.join(HERE, 'yt-dlp.exe')  # 유튜브 등 사이트 주소 → 영상 주소 (mpv가 PATH에서 찾아 씀)
-YTDL_FORMAT = 'bv*[height<=1080]+ba/b[height<=1080]/bv*+ba/b'  # 사이트 영상은 1080p까지: 4K는 프레임 이동이 느려짐
-LIVE_DIR = os.path.join(os.environ.get('TEMP', HERE), 'FramePlayer-live')  # 라이브 전체 재생 목록을 두는 곳
-LIVE_MAX = 30000  # shortcut: 재생 목록에 넣는 조각 수 상한 (5초 조각이면 약 41시간), 더 긴 방송은 최근 것만
-NET_WL = 'protocol_whitelist=[file,http,https,tls,tcp,crypto]'  # PC 안의 재생 목록이 인터넷 조각을 읽게 허용
-CHZZK_VIDEO = re.compile(r'https?://chzzk\.naver\.com/video/(\d+)')
+YTDL_SORT = 'res:1080,fps,vcodec:h264,acodec:aac'  # 사이트 영상은 1080p까지: 4K는 프레임 이동이 느려짐 (세로 영상은 짧은 변 기준)
+YTDL = {'ytdl_format': 'bv*+ba/b', 'ytdl_raw_options': f'format-sort=[{YTDL_SORT}]'}
+YOUTUBE = re.compile(r'https?://(?:(?:www|m)\.)?(?:youtube\.com/(?:watch\?|live/|(?:@|c/|channel/|user/)[^/]+/live)|youtu\.be/)')
+LIVE_MAX = 100000  # shortcut: 라이브에서 불러오는 조각 수 상한 (2초 조각이면 55시간), 더 긴 방송은 최근 것만. 목록이 더 길면 엔진이 버거움
+# live_start_index=0: 라이브 목록의 시각을 늘 첫 조각 기준으로 (재생과 내보내기가 같은 시각을 가리킴). 나머지: 송출이 멈춰도 끝내지 않고 기다림
+LIVE_OPT = 'live_start_index=0,max_reload=1000000,m3u8_hold_counters=1000000'
+CHZZK = re.compile(r'https?://(?:m\.)?chzzk\.naver\.com/(video|live)/(\w+)')
 REPO = 'sbk283/frame-player'  # 새 버전 확인 (GitHub 릴리즈)
 
 
@@ -131,74 +133,162 @@ def ytdl_info(p):
         return None
 
 
-def first_segment(exists, lo, hi):
-    """exists(n)가 처음 참이 되는 n (hi는 참). 아주 긴 방송은 앞부분이 지워져 있어서 남은 첫 조각을 찾음"""
-    while lo < hi:
-        mid = (lo + hi) // 2
-        if exists(mid):
-            hi = mid
-        else:
-            lo = mid + 1
-    return lo
+def q(v):  # loadfile 옵션 값: 쉼표·괄호가 들어 있어도 한 덩어리로 읽히게 (길이는 바이트 수)
+    return f'%{len(v.encode())}%{v}'
 
 
-def write_playlist(lv, last, ended=False):
-    """lv의 조각을 last까지 HLS 재생 목록에 씀. 처음엔 전체를, 그 뒤엔 새 조각만 끝에 붙임
-    (재생 중에는 엔진이 파일을 열어 두고 있어 Windows에서 바꿔 쓸 수 없음).
-    끝나지 않은 목록(EVENT)이라 엔진이 다시 읽어 늘어난 만큼 이어 감"""
-    start = lv.get('next')
-    lines = [] if start else ['#EXTM3U', '#EXT-X-VERSION:3', f"#EXT-X-TARGETDURATION:{math.ceil(lv['dur'])}",
-                              '#EXT-X-PLAYLIST-TYPE:EVENT', f"#EXT-X-MEDIA-SEQUENCE:{lv['first']}"]
-    for n in range(start or lv['first'], last + 1):
-        lines += [f"#EXTINF:{lv['dur']},", lv['tmpl'].format(n)]
-    if ended:
-        lines.append('#EXT-X-ENDLIST')
-    with open(lv['path'], 'a' if start else 'w', encoding='utf-8') as f:
-        f.write('\n'.join(lines) + '\n')  # 한 번에 써서 엔진이 반쯤 쓴 줄을 읽을 일이 거의 없게
-    lv['next'] = last + 1
+class YtLive:
+    """유튜브 라이브를 방송 시작부터 통째로 보게 해 주는, 이 PC 안에서만 도는 작은 웹 서버.
+    유튜브는 라이브의 영상(v)과 소리(a)를 몇 초짜리 조각(sq=0, 1, 2…)으로 보관함. 조각을 모두 적은 재생 목록(HLS)을
+    엔진에 주고, 엔진이 조각을 달라고 하면 유튜브에서 받는 대로 전해 줌. 엔진이 목록을 다시 읽을 때마다 새로 나온 조각이 붙음.
+    shortcut: 서버는 프로그램이 끝날 때까지 둠 (내보내는 중일 수 있어서). 라이브를 수백 개 열면 그때 정리"""
 
+    def __init__(self, link):
+        self.link, self.lock, self.src = link, threading.RLock(), None
+        self.last, self.asked, self.grew, self.ended, self.rest = -1, 0, time.time(), False, 5
+        self.look_up()
+        if not self.src:  # 라이브가 아님
+            return
+        self.update()
+        for hours in (120, 48, 24, 12, 6, 3, 1):  # 유튜브는 조각을 일주일쯤 보관함 (2026-12 확인). 덜 보관하는 방송이면 있는 데까지만
+            self.first = max(0, self.last - min(LIVE_MAX, int(hours * 3600 / self.dur)))
+            try:
+                self.get('v', self.first, end=0).close()
+                break
+            except urllib.error.HTTPError:
+                pass
+        import http.server, secrets
+        live, token = self, secrets.token_hex(8)  # 주소에 임의의 값: 웹 페이지나 다른 프로그램이 짐작해서 쓰지 못하게
 
-def live_head(media):  # 유튜브 라이브 재생 목록에서 (최신 조각 번호, 방송이 끝났는지)
-    text = http_get(media).read().decode('utf-8', 'replace')
-    return int(re.findall(r'/sq/(\d+)/', text)[-1]), '#EXT-X-ENDLIST' in text
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = 'HTTP/1.1'
 
+            def do_GET(self):
+                m = re.fullmatch(rf'/{token}/(?:(live|[va])\.m3u8|([va])/(\d+)\.mp4)', self.path)
+                parts = iter(()) if not m else iter([live.playlist(m[1]).encode()]) if m[1] else live.fetch(m[2], m[3])
+                self.close_connection = True
+                try:
+                    part = next(parts, None)
+                    if part is None:
+                        return self.send_error(404)
+                    self.send_response(200)
+                    self.send_header('Transfer-Encoding', 'chunked')  # 유튜브도 크기를 모르는 채 보내기 시작할 때가 있음: 나눠 보내고 끝을 알림
+                    self.send_header('Connection', 'close')
+                    self.end_headers()
+                    while part:
+                        self.wfile.write(b'%x\r\n%s\r\n' % (len(part), part))
+                        part = next(parts, None)
+                    self.wfile.write(b'0\r\n\r\n')
+                except OSError:  # 엔진이 받다가 끊음(다른 위치로 이동), 또는 끝내 다 못 받음(끝 표시 없이 닫아 엔진이 알게 함)
+                    pass
 
-def youtube_live(info, path):
-    """유튜브 라이브의 방송 시작부터 지금까지 조각을 모두 담은 재생 목록을 path에 만듦.
-    유튜브는 최근 1시간만 목록에 주지만 조각 주소의 /sq/번호/만 바꾸면 그 전 조각도 받을 수 있음"""
-    fmts = [f for f in info['formats'] if f.get('protocol') == 'm3u8_native'
-            and f.get('acodec') not in (None, 'none') and (f.get('height') or 0) <= 1080]  # 영상·소리가 한 조각에
-    media = max(fmts, key=lambda f: f.get('height') or 0)['url']
-    text = http_get(media).read().decode('utf-8', 'replace')
-    seg = [x for x in text.splitlines() if x and not x.startswith('#')][-1]
-    tmpl = re.sub(r'/sq/\d+/', '/sq/{}/', seg.replace('{', '{{').replace('}', '}}'))
-    last = int(re.search(r'/sq/(\d+)/', seg)[1])
-    dur = float(re.findall(r'#EXTINF:([\d.]+)', text)[-1])  # shortcut: 조각 길이가 일정하다고 봄 (유튜브 라이브는 일정)
+            def log_message(self, *a):  # exe에는 stderr가 없음
+                pass
+        srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.url = f'http://127.0.0.1:{srv.server_port}/{token}/live.m3u8'
 
-    def exists(n):
+    def look_up(self):  # 조각 주소 알아내기. 주소는 몇 시간 뒤 만료되므로 그때 다시 부름
+        import subprocess
+        self.looked = time.time()
+        r = subprocess.run([YTDLP, '--no-config', '--no-playlist', '--live-from-start', '-S', YTDL_SORT, '-f', 'bv+ba',
+                            '--print', '%(.{id,title,live_status})j', '--print', '%(requested_formats.:.{url,target_duration})j',
+                            self.link], capture_output=True, timeout=30, creationflags=0x08000000)
+        info, (v, a) = [json.loads(x) for x in r.stdout.splitlines()[:2]]
+        self.status = info['live_status']  # is_live: 방송 중, post_live: 막 끝나서 유튜브가 아직 다시보기로 만드는 중
+        if self.status in ('is_live', 'post_live'):
+            self.src, self.dur = {'v': v['url'], 'a': a['url']}, float(v['target_duration'])
+            self.expire = int(re.search(r'[?&]expire=(\d+)', v['url'])[1])
+            self.title, self.link = info['title'], 'https://www.youtube.com/watch?v=' + info['id']  # 채널의 /live 주소는 나중에 다른 방송이 될 수 있음
+
+    def segment(self, track, n=None):
+        with self.lock:
+            now = time.time()
+            if now > self.expire - 60 and now - self.looked > self.rest:  # 계속 거절당하면 점점 뜸하게 (5초 → 1분)
+                self.rest = min(self.rest * 2, 60)
+                self.look_up()
+            return self.src[track] + (f'&sq={n}' if n is not None else '')
+
+    def get(self, track, n=None, start=0, end=''):
         try:
-            http_get(tmpl.format(n), Range='bytes=0-0').close()
-            return True
-        except Exception:
-            return False
-    first = max(0, last - LIVE_MAX)
-    if not exists(first):
-        first = first_segment(exists, first, last)
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    lv = {'path': path, 'media': media, 'tmpl': tmpl, 'dur': dur, 'first': first}
-    write_playlist(lv, last)
-    return lv
+            r = http_get(self.segment(track, n), Range=f'bytes={start}-{end}')
+        except urllib.error.HTTPError as ex:
+            if ex.code == 403:  # 주소가 예정보다 일찍 만료됨 (멀쩡한 주소도 드물게 거절함): 다음번에 새로 알아냄
+                self.expire = 0
+            raise
+        self.rest = 5
+        return r
+
+    def fetch(self, track, n):
+        """조각의 내용을 받는 대로 내보냄. 인터넷이 끊기면 1분쯤 기다리며 끊긴 곳부터 이어 받음
+        (바로 못 준다고 하면 엔진이 그 조각을 건너뛰어서 한참 뒤로 넘어가 버림)"""
+        sent = 0
+        for _ in range(60):
+            try:
+                r = self.get(track, n, sent)
+                if sent and r.status != 206:  # 이어 받기를 무시하고 처음부터 보내 줌: 그대로 이으면 화면이 깨짐
+                    raise OSError
+                size = r.headers['Content-Length']
+                end = sent + int(size) if size else 0
+                while part := r.read(65536):
+                    sent += len(part)
+                    yield part
+                if sent >= end:  # 크기를 모르고 받을 때(0)는, 중간에 끊기면 read가 오류를 내므로 여기까지 오면 다 받은 것
+                    return
+            except urllib.error.HTTPError as ex:
+                if ex.code == 404:  # 유튜브에서 지워진 조각
+                    return
+            except Exception:  # 인터넷이 끊김
+                pass
+            time.sleep(1)
+        raise OSError('조각을 다 받지 못함')
+
+    def update(self):  # 가장 새 조각 번호 확인 (영상·소리 목록이 잇따라 물으므로 2초 안에는 다시 묻지 않음)
+        with self.lock:
+            now = time.time()
+            if now - self.asked < 2:
+                return
+            self.asked = now
+            r = self.get('v', end=0)
+            r.close()
+            n = int(r.headers['X-Head-Seqnum'])
+            if n > self.last:
+                self.last, self.grew = n, now
+            elif now - max(self.grew, self.looked) > 60:  # 새 조각이 1분째 없음: 끝난 건지, 방송하는 쪽이 잠깐 끊긴 건지 확인
+                try:
+                    self.look_up()
+                except Exception:  # 끝나고 비공개로 바뀌는 방송도 있음
+                    pass
+            self.ended = self.status != 'is_live' or now - self.grew > 300
+
+    def playlist(self, name):
+        if name == 'live':
+            return ('#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="a",DEFAULT=YES,AUTOSELECT=YES,URI="a.m3u8"\n'
+                    '#EXT-X-STREAM-INF:BANDWIDTH=8000000,AUDIO="a"\nv.m3u8\n')
+        try:
+            self.update()
+        except Exception:  # 인터넷이 끊김: 아는 데까지만 줌 (못 준다고 하면 엔진이 재생을 끝내 버림)
+            pass
+        # 첫 조각은 1초 길게 적음: 실제 조각 시각이 조금 어긋나도 찾는 장면보다 앞에서 읽기 시작해 정확한 프레임에 섬
+        lines = ['#EXTM3U', '#EXT-X-VERSION:7', f'#EXT-X-TARGETDURATION:{math.ceil(self.dur) + 1}', '#EXT-X-PLAYLIST-TYPE:EVENT',
+                 f'#EXT-X-MEDIA-SEQUENCE:{self.first}', f'#EXTINF:{self.dur + 1},', f'{name}/{self.first}.mp4']
+        lines += [f'#EXTINF:{self.dur},\n{name}/{n}.mp4' for n in range(self.first + 1, self.last + 1)]
+        if self.ended:  # 방송이 다시 이어지면 실시간 버튼으로 계속 볼 수 있음
+            lines.append('#EXT-X-ENDLIST')
+        return '\n'.join(lines) + '\n'
 
 
-def chzzk_replay(url):
-    """치지직 다시보기의 (HLS 주소, 제목). 방송이 끝나면 바로 올라오는 '라이브 되감기' 영상은 yt-dlp가 아직 못 읽어서 직접 찾음.
-    그런 영상이 아니면 None (yt-dlp에 맡김)"""
-    m = CHZZK_VIDEO.match(url)
-    c = json.load(http_get(f'https://api.chzzk.naver.com/service/v2/videos/{m[1]}'))['content'] if m else {}
-    if not c.get('liveRewindPlaybackJson'):
+def chzzk(url):
+    """치지직 다시보기·라이브의 (HLS 주소, 제목, 라이브인지). 치지직이 공개하는 재생 정보를 직접 읽음.
+    방송이 끝나면 바로 올라오는 '라이브 되감기' 다시보기는 yt-dlp가 아직 못 읽음. 재생 정보가 없으면 None (yt-dlp에 맡김)"""
+    kind, key = CHZZK.match(url).groups()
+    api, field, title = {'video': (f'v2/videos/{key}', 'liveRewindPlaybackJson', 'videoTitle'),
+                         'live': (f'v3/channels/{key}/live-detail', 'livePlaybackJson', 'liveTitle')}[kind]
+    c = json.load(http_get('https://api.chzzk.naver.com/service/' + api))['content']
+    if not c.get(field) or c.get('status') == 'CLOSE':
         return None
-    hls = next(x for x in json.loads(c['liveRewindPlaybackJson'])['media'] if x['mediaId'] == 'HLS')
-    return hls['path'], c.get('videoTitle') or url
+    hls = next(x for x in json.loads(c[field])['media'] if x['mediaId'] == 'HLS')
+    return hls['path'], c.get(title) or url, kind == 'live'
 
 
 def newer(tag, cur=VERSION):  # 'v1.10.0' 이 cur보다 새 버전인지
@@ -531,7 +621,8 @@ class App:
     def __init__(self, root, cfg_file):
         self.root, self.cfg_file, self.cfg = root, cfg_file, load_cfg(cfg_file)
         self.fs, self.path, self.closed, self.q = False, '', False, queue.Queue()
-        self.shown_title, self.loading, self.load_error, self.ytdl_updated, self.live = '', '', '', False, None
+        self.shown_title, self.loading, self.load_error, self.ytdl_updated = '', '', '', False
+        self.live, self.live_link, self.live_ask, self.wait_ticks = None, '', False, 0  # 처음부터 담은 라이브(YtLive), 라이브의 원래 링크, 어디서부터 볼지 물을 차례
         self.topmost, self.prev_speed, self.ab_saved, self.fit_pending, self.play_ticks = False, None, None, None, 0
         self.dlg = self.helpw = self.menu = self.resume_dlg = self.export_dlg = self.export = None
         root.title('프레임 플레이어')
@@ -566,6 +657,7 @@ class App:
 
         self.btn(row, '열기', 'Ctrl+o', '파일 열기 (Ctrl+O) · 영상을 화면에 끌어다 놓아도 됩니다', font=UI)
         self.btn(row, '링크', 'Ctrl+u', '동영상 링크 열기 (Ctrl+U) · 유튜브 등 · 링크를 복사해 두고 Ctrl+V로 바로 열어도 됩니다', font=UI)
+        self.live_btn = self.btn(row, '실시간', None, '실시간 갱신: 라이브를 지금까지 새로 불러와 방송 중인 장면으로 이동', font=UI, cmd=self.go_live)
         self.btn(row, '⏮', 'PGUP', '이전 파일 (PgUp)')
         self.btn(row, '⏪', 'LEFT', '뒤로 (←) · Ctrl/Shift/Ctrl+Alt+← 더 길게')
         self.btn(row, '◀ 1F', 'd', '이전 프레임 (D) · 탐색바 위에서 휠')
@@ -609,7 +701,7 @@ class App:
             input_default_bindings=False, osd_font='Malgun Gothic', osd_font_size=30,
             screenshot_template='%F_%wH-%wM-%wS.%wT', watch_later_dir=watch_later,
             watch_later_options='start',  # 이어 보기는 위치만 (음량·속도는 파일마다 안 바뀌게)
-            scripts=os.path.join(HERE, 'resume.lua'), ytdl_format=YTDL_FORMAT)
+            scripts=os.path.join(HERE, 'resume.lua'), **YTDL)
         for k in MPV_OPT:
             self.apply(k)
         if self.cfg['remember_volume']:
@@ -717,40 +809,89 @@ class App:
          }.get(cmd, lambda: p.show_text(f'알 수 없는 명령: {cmd}', 1500))()
 
     # ---- 열기 ----
-    def load(self, path):
+    def load(self, path, play=False):
         # 새 파일에만 적용되는 옵션으로: 바꾸기 전 파일이 잠깐 재생돼 이어 보기 위치가 밀리는 일 없음.
         # 이어 보기를 물어볼 때는 일단 멈춘 채로 열고, 답을 들은 뒤 재생
         ask = self.cfg['resume'] == 'ask'
-        self.loading, self.load_error, self.live = path, '', None  # 라이브 재생 목록 늘리기도 멈춤
-        pause = 'yes' if ask or not self.cfg['autoplay'] else 'no'
+        self.loading, self.load_error, self.live, self.live_link = path, '', None, ''
+        pause = 'no' if play or self.cfg['autoplay'] and not ask else 'yes'
         if is_url(path):  # 사이트 주소는 영상 주소를 알아내는 데 몇 초 걸림
             self.p.show_text('링크를 여는 중...', 30000)
-        if CHZZK_VIDEO.match(path):
+        if CHZZK.match(path):
             def work():
                 try:
-                    r = chzzk_replay(path)
+                    r = chzzk(path)
                 except Exception:
                     r = None
-                self.q.put(('call', lambda: self.loading == path and (  # 그동안 다른 영상을 열었으면 그대로 둠
-                    self.p.loadfile(r[0], pause=pause, force_media_title=r[1]) if r else self.p.loadfile(path, pause=pause))))
+                self.q.put(('call', lambda: self.loading == path and self.open_chzzk(path, r, pause)))  # 그동안 다른 영상을 열었으면 그대로 둠
             threading.Thread(target=work, daemon=True).start()
             return
+        if YOUTUBE.match(path):  # 라이브인지 함께 알아봄 (아니면 아무 일도 안 하고 아래에서 여는 대로 봄)
+            threading.Thread(target=self.find_live, args=(path,), daemon=True).start()
         self.p.loadfile(path, pause=pause)
+
+    def open_chzzk(self, path, found, pause):
+        if not found:
+            return self.p.loadfile(path, pause=pause)
+        hls, title, live = found
+        self.live_link = path if live else ''
+        self.p.loadfile(hls, pause=pause, force_media_title=q(title))
+
+    def find_live(self, link):  # 유튜브 라이브면 방송 시작부터 지금까지의 조각을 모두 찾아 통째로 엶 (다른 스레드에서, 몇 초)
+        for retry in (lambda: None, lambda: time.sleep(3), self.update_ytdlp):  # 잠깐 끊긴 인터넷, 낡은 yt-dlp일 수 있음
+            retry()
+            if link != (self.loading or self.p.path):  # 그동안 다른 영상을 열었음
+                return
+            try:
+                lv = YtLive(link)
+            except Exception:
+                continue
+            if lv.src:
+                self.q.put(('call', lambda: self.open_found(link, lv)))
+            return
+        self.q.put(('call', lambda: self.live_link == link and self.p.show_text(
+            '라이브를 처음부터 불러오지 못했습니다. 실시간으로만 봅니다', 4000)))
+
+    def open_found(self, link, lv):
+        if link != (self.loading or self.p.path):
+            return
+        self.live, self.live_link, self.live_ask = lv, link if lv.status == 'is_live' else '', True
+        self.loading = ''
+        self.open_live(from_start=lv.status != 'is_live')  # 막 끝난 방송은 처음부터
+
+    def open_live(self, from_start=False, play=False):
+        lv = self.live  # 실시간은 끝에서 조각 3개쯤 앞부터 (더 가까우면 아직 안 온 조각을 기다리느라 끊김)
+        self.p.loadfile(lv.url, start='0' if from_start else f'-{max(lv.dur * 3, 10)}',
+                        pause='no' if play or self.cfg['autoplay'] else 'yes',
+                        force_media_title=q(lv.title), resume_playback='no', demuxer_lavf_o=q(LIVE_OPT))
+
+    def go_live(self):  # 실시간 버튼
+        if not self.live_link:
+            return self.p.show_text('라이브 방송을 볼 때 쓰는 버튼입니다', 2000)
+        self.p.show_text('실시간으로 갱신하는 중...', 1500)
+        self.p.speed = 1
+        if self.live:
+            self.open_live(play=True)
+        else:
+            self.load(self.live_link, play=True)
+
+    def update_ytdlp(self):  # 사이트가 바뀌면 yt-dlp가 낡아서 못 여는 일이 잦음: 켜져 있는 동안 한 번만 최신으로 바꿈
+        import subprocess
+        if not self.ytdl_updated:
+            self.ytdl_updated = True
+            try:
+                subprocess.run([YTDLP, '-U'], capture_output=True, timeout=120, creationflags=0x08000000)
+            except Exception:
+                pass
 
     def load_failed(self):
         url = self.loading
         direct = os.path.splitext(urllib.parse.urlparse(url).path)[1].lower() in VIDEO_EXT  # 영상 파일 주소는 yt-dlp와 무관
         if is_url(url) and not direct and not self.ytdl_updated and os.path.isfile(YTDLP):
-            # 사이트가 바뀌면 yt-dlp가 낡아서 못 여는 일이 잦음: 한 번만 최신으로 바꾸고 다시 시도
-            self.ytdl_updated = True
             self.p.show_text('열지 못해서 yt-dlp를 최신으로 바꾸고 다시 시도합니다...', 120000)
 
             def update():
-                import subprocess
-                try:
-                    subprocess.run([YTDLP, '-U'], capture_output=True, timeout=120, creationflags=0x08000000)
-                except Exception:
-                    pass
+                self.update_ytdlp()
                 self.q.put(('call', lambda: self.loading == url and self.load(url)))  # 그동안 다른 영상을 열었으면 그대로 둠
             threading.Thread(target=update, daemon=True).start()
             return
@@ -760,8 +901,6 @@ class App:
 
     def name(self):  # 창 제목·팝업에 쓸 이름: 파일은 파일 이름, 링크는 영상 제목
         path = self.p.path or ''
-        if self.live and path == self.live['path']:
-            return self.live['title']
         return urllib.parse.unquote(self.p.media_title or path) if is_url(path) else os.path.basename(path)
 
     def file_loaded(self):  # 파일을 열 때마다 (같은 파일을 다시 열어도)
@@ -773,15 +912,20 @@ class App:
             self.resume_dlg.destroy()
         if not self.export and self.export_dlg is not None and self.export_dlg.winfo_exists():
             self.export_dlg.destroy()
+        if self.live and self.p.path == self.live.url:
+            if self.live_ask:
+                self.live_ask = False
+                self.ask_live()
+            else:  # 실시간 버튼으로 다시 엶: 그동안 바꾼 창 크기를 그대로 둠
+                self.fit_pending = None
+            return
         info = ytdl_info(self.p) if is_url(self.p.path) else None
-        if info and info.get('is_live'):  # 라이브는 이어 보기를 묻지 않음 (위치가 의미 없음)
+        if info and info.get('is_live'):
+            self.live_link = self.p.path
+        if self.live_link:  # 라이브는 이어 보기를 묻지 않음 (위치가 의미 없음)
             if c['autoplay']:
                 self.p.pause = False
-            if info.get('extractor') == 'youtube':
-                self.start_live(info, self.p.path)
             return
-        if self.live and self.p.path == self.live['path']:
-            return  # 라이브 전체 재생 목록: 어디서부터 볼지는 라이브 팝업에서 정함
         if c['resume'] != 'ask':
             return
         start = self.p['start']  # 저장된 위치에서 열리면 mpv가 이 파일에만 시작 위치를 넣어 둠 (없으면 'none')
@@ -803,50 +947,20 @@ class App:
         self.ask('이어 보기', f'{self.name()}\n\n이전에 보던 위치가 있습니다: {fmt(pos)}\n어디서부터 재생할까요?',
                  '이어서 보기', '처음부터', '환경 설정(F5) › 재생에서 항상 이어서 보기로 바꿀 수 있습니다', answer)
 
-    def start_live(self, info, url):  # 유튜브 라이브: 방송 시작부터 지금까지 담은 재생 목록을 만듦 (몇 초, 그동안 실시간 재생)
-        self.p.show_text('라이브 방송: 방송 시작부터 불러오는 중...', 20000)
-
-        def work():
-            try:
-                lv = youtube_live(info, os.path.join(LIVE_DIR, re.sub(r'[^\w-]', '_', info['id']) + '.m3u8'))
-                lv.update(src=url, title=info.get('title') or url)
-                self.q.put(('call', lambda: self.live_ready(lv)))
-            except Exception:
-                self.q.put(('call', lambda: self.p.path == url and self.p.show_text(
-                    '라이브를 처음부터 불러오지 못했습니다. 실시간으로만 봅니다', 3000)))
-        threading.Thread(target=work, daemon=True).start()
-
-    def live_ready(self, lv):
-        if self.p.path != lv['src']:  # 그동안 다른 영상을 열었음
-            return
-        self.p.show_text('', 1)
-        self.live = lv
-        threading.Thread(target=self.follow_live, args=(lv,), daemon=True).start()
+    def ask_live(self):
+        lv = self.live
+        span = hm((lv.last - lv.first + 1) * lv.dur)
+        what = f'방송 시작부터 지금까지 {span}' if lv.first == 0 else f'최근 {span}'  # 아주 긴 방송은 앞부분이 지워져 있음
+        if lv.status != 'is_live':
+            return self.p.show_text(f'끝난 라이브: 방송 전체 {span} 분량을 불러왔습니다', 4000)
 
         def answer(from_start):
-            self.p.loadfile(lv['path'], pause='no' if self.cfg['autoplay'] else 'yes', resume_playback='no',
-                            demuxer_lavf_o=f'%{len(NET_WL)}%{NET_WL}', **({'start': '0'} if from_start else {}))
-        span = hm((lv['next'] - lv['first']) * lv['dur'])
-        what = f'방송 시작부터 지금까지 {span}' if lv['first'] == 0 else f'유튜브에 남아 있는 최근 {span}'  # 앞부분은 지워짐
-        self.ask('라이브 방송', f"{lv['title']}\n\n{what} 분량을 모두 불러왔습니다.\n어디서부터 볼까요?", '처음부터', '실시간',
-                 '탐색바로 방송 중 어느 시점이든 오갈 수 있습니다', answer)
-
-    def follow_live(self, lv):  # 방송이 이어지는 동안 새 조각을 재생 목록 뒤에 붙임
-        while self.live is lv and not self.closed:
-            time.sleep(20)
-            try:
-                last, ended = live_head(lv['media'])
-                if self.live is lv and (last >= lv['next'] or ended):
-                    write_playlist(lv, last, ended)
-                if ended:
-                    return
-            except urllib.error.HTTPError as ex:
-                if ex.code in (403, 404, 410):  # shortcut: 유튜브 조각 주소는 약 6시간 뒤 만료됨, 다시 열면 새 주소로 받음
-                    self.q.put(('call', lambda: self.live is lv and self.p.show_text(
-                        '라이브 주소가 만료돼 더 이어 붙이지 못합니다. 링크를 다시 열어 주세요', 8000)))
-                    return
-            except Exception:
-                pass  # 잠깐 끊긴 인터넷: 다음 차례에 다시
+            if from_start:
+                self.p.command('seek', 0, 'absolute+exact')
+            if self.cfg['autoplay']:
+                self.p.pause = False
+        self.ask('라이브 방송', f'{lv.title}\n\n{what} 분량을 모두 불러왔습니다.\n어디서부터 볼까요?', '처음부터', '실시간',
+                 '탐색바로 어느 시점이든 오갈 수 있습니다 · 실시간 버튼: 방송 중인 장면으로', answer, close=False)
 
     def check_update(self, manual=False):
         def work():
@@ -1392,7 +1506,7 @@ class App:
             self.path, self.ab_saved = path, None  # \ 키가 이전 영상의 반복 구간을 되살리지 않게
             if path:
                 p.command('show-text', '', 1)
-                if os.path.isfile(path) and not path.startswith(LIVE_DIR):  # 주소(URL)는 토큰이 있을 수 있고, 라이브 목록은 몇 시간 뒤 만료
+                if os.path.isfile(path):  # 주소(URL)는 로그인 토큰이 들어 있을 수 있어 기록하지 않음
                     c['recent'] = [path] + [r for r in c['recent'] if r != path][:9]
             else:
                 p.command('show-text', (self.load_error + '\n\n' if self.load_error else '') + IDLE, 10 ** 9, 0)  # OSD를 꺼도 안내는 보이게
@@ -1402,6 +1516,9 @@ class App:
             self.root.title(title)
         if self.export:
             self.export_progress()
+        self.wait_ticks = self.wait_ticks + 1 if is_url(path) and (p.seeking or p.paused_for_cache) else 0
+        if self.wait_ticks and self.wait_ticks % 40 == 0:  # 2초마다: 멈춘 것처럼 보이지 않게
+            p.show_text('인터넷에서 불러오는 중...', 2500)
         playing = bool(path) and not p.pause
         if p.eof_reached and self.play_ticks >= 3:  # 재생하다 끝에 닿았을 때만 (프레임 이동으로 끝에 간 건 제외)
             action = c['end_action']
@@ -1418,6 +1535,8 @@ class App:
             self.topmost = top
             self.root.attributes('-topmost', top)
         self.pin.config(fg=ACCENT if mode != 'never' else FG)
+        behind = self.live and dur - pos > max(self.live.dur * 6, 30)
+        self.live_btn.config(fg=DIM if not self.live_link else FG if behind else ACCENT)
         self.play.config(text='⏸' if playing else '▶')
         self.time.config(text=f'{fmt(pos)} / {fmt(dur)}')
         n, total, fps = p.estimated_frame_number, p.estimated_frame_count, p.container_fps
@@ -1454,6 +1573,10 @@ class App:
         p = self.p
         if not p.path or not p.duration:
             p.show_text('먼저 영상을 여세요', 1500)
+            return
+        if self.live_link and not (self.live and p.path == self.live.url):
+            # 내보내기 엔진이 라이브에 따로 접속하면 시각의 기준이 달라 엉뚱한 장면을 자름
+            p.show_text('이 라이브는 방송 중에 자를 수 없습니다. 방송이 끝난 뒤 다시보기 링크로 잘라 주세요', 4000)
             return
         if self.export_dlg is not None and self.export_dlg.winfo_exists():
             self.export_dlg.deiconify()
@@ -1514,7 +1637,7 @@ class App:
                 return update_info()
             if not 0 <= x < y <= (src_dur or 0) + 0.001:
                 return info.config(text='시작이 끝보다 앞이어야 하고, 영상 길이 안이어야 합니다')
-            if is_url(src) or (self.live and src == self.live['path']):  # 링크: 영상 제목으로 이름, 저장 위치는 '동영상' 폴더
+            if is_url(src):  # 링크: 영상 제목으로 이름, 저장 위치는 '동영상' 폴더
                 stem = re.sub(r'[\\/:*?"<>|\s]+', ' ', src_name).strip()[:80] or '영상'
                 ext = os.path.splitext(urllib.parse.urlparse(src).path)[1].lower()
                 ext, folder = ext if ext in VIDEO_EXT else '.mp4', os.path.join(os.path.expanduser('~'), 'Videos')
@@ -1547,6 +1670,7 @@ class App:
             self.export_status('원본 파일에는 덮어쓸 수 없습니다. 다른 이름을 고르세요')
             return False
         import subprocess, tempfile
+        live = self.live and src == self.live.url
         end = b + 1.25 / (fps or self.p.container_fps or 30)  # 끝 프레임까지 포함 (프레임이 '끝나는' 시각 기준으로 잘리므로)
         self.export_seq = jid = getattr(self, 'export_seq', 0) + 1  # 작업 번호: 취소된 이전 작업의 늦은 완료 신호를 걸러냄
         x = self.export = {'id': jid, 'out': out, 'tmp': None, 'a': a, 'end': end, 'cur': a, 'cancel': False}
@@ -1561,15 +1685,15 @@ class App:
                     o=tmp, start=str(a), end=str(end), ovc='libx264', ovcopts='crf=18,preset=veryfast',
                     oac='aac', oacopts='b=192k', hr_seek='yes', idle='no', keep_open='no', osd_level=0,
                     resume_playback='no', sub_auto='fuzzy' if subs else 'no', sid='auto' if subs else 'no',
-                    ytdl_format=YTDL_FORMAT,  # 사이트 링크는 이 엔진도 yt-dlp로 같은 화질을 다시 찾음
-                    **({'demuxer_lavf_o': NET_WL} if src.lower().endswith('.m3u8') else {}))
+                    **YTDL,  # 사이트 링크는 이 엔진도 yt-dlp로 같은 화질을 다시 찾음
+                    **({'demuxer_lavf_o': LIVE_OPT} if live else {}))
                 # 종료 사유(0 = 정상 끝)는 콜백 안에서만 읽을 수 있어 바로 꺼내 넘김
                 e.event_callback('end-file')(lambda ev: self.q.put(('export-done', jid, ev.data.reason)))
                 e.loadfile(src)
             else:  # ffmpeg 스트림 복사: 무손실이지만 키프레임 단위
                 proc = x['proc'] = subprocess.Popen(
                     [find_ffmpeg(), '-hide_banner', '-nostdin', '-v', 'error', '-y', '-ss', f'{a:.3f}']
-                    + (['-protocol_whitelist', NET_WL.split('=')[1].strip('[]')] if src.lower().endswith('.m3u8') else []) + ['-i', src,
+                    + (re.sub(r'(\w+)=(\w+),?', r'-\1 \2 ', LIVE_OPT).split() if live else []) + ['-i', src,
                      '-t', f'{end - a:.3f}', '-map', '0:v:0?', '-map', '0:a?', '-c', 'copy',
                      '-avoid_negative_ts', 'make_zero', '-progress', 'pipe:1', '-nostats', tmp],
                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT,  # 한 줄기로 읽어야 오류 출력이 쌓여 멈추는 일이 없음
@@ -1680,8 +1804,6 @@ class App:
                 self.cancel_export()  # 반쯤 쓴 임시 파일 정리
             self.save()
             self.p.terminate()  # 재생 위치는 resume.lua가 저장
-            if self.live and os.path.exists(self.live['path']):  # 라이브 재생 목록 (조각 주소가 몇 시간 뒤 만료돼 남겨 둘 이유 없음)
-                os.remove(self.live['path'])
         finally:
             self.root.destroy()
 
@@ -1742,17 +1864,14 @@ def selftest(app, video, tmp, real_input):
     check('기본 앱 등록 → 해제 (검사 전용 이름으로)', reg_ok and gone)
     dib = frame_dib({'format': 'bgr0', 'w': 2, 'h': 2, 'stride': 12, 'data': bytes(range(24))})
     check('클립보드 이미지 변환 (아래 줄부터, 알파 255)', len(dib) == 56 and dib[40:48] == bytes([12, 13, 14, 255, 16, 17, 18, 255]))
-    check('남은 첫 조각 찾기', first_segment(lambda n: n >= 37, 0, 100) == 37 and first_segment(lambda n: True, 0, 9) == 0)
-    lv = {'path': os.path.join(tmp, 'live.m3u8'), 'tmpl': 'http://x/sq/{}/s.ts', 'dur': 5.0, 'first': 3}
-    write_playlist(lv, 5)
-    write_playlist(lv, 7, ended=True)
-    txt = open(lv['path'], encoding='utf-8').read()
-    check('라이브 재생 목록: 처음엔 전체 → 새 조각만 덧붙임 → 끝 표시',
-          txt.count('#EXTM3U') == 1 and txt.count('#EXTINF:5.0,') == 5 and '/sq/3/' in txt and '/sq/7/' in txt
-          and '/sq/8/' not in txt and txt.rstrip().endswith('#EXT-X-ENDLIST') and lv['next'] == 8)
+    import subprocess
+    r = subprocess.run([YTDLP, '--version'], capture_output=True, timeout=60, creationflags=0x08000000)  # exe 안에서도 실행되는지
+    check(f'yt-dlp 실행 ({r.stdout.decode().strip()})', r.returncode == 0)
     check('새 버전 비교', newer('v1.10.0', '1.9.9') and not newer('v1.1.0', '1.1.0') and not newer('1.0.9', '1.1.0'))
-    check('치지직 다시보기 링크 구분', CHZZK_VIDEO.match('https://chzzk.naver.com/video/16855388')
-          and not CHZZK_VIDEO.match('https://chzzk.naver.com/live/abc'))
+    check('링크 구분 (치지직·유튜브)', CHZZK.match('https://chzzk.naver.com/video/16855388')[1] == 'video'
+          and CHZZK.match('https://m.chzzk.naver.com/live/abc12')[2] == 'abc12' and not CHZZK.match('https://chzzk.naver.com/abc')
+          and all(map(YOUTUBE.match, ('https://www.youtube.com/watch?v=x', 'https://youtu.be/x?si=y', 'https://m.youtube.com/live/x',
+                                      'https://www.youtube.com/@채널/live'))) and not YOUTUBE.match('https://www.youtube.com/@채널/videos'))
     bad = os.path.join(tmp, 'bad.json')
     with open(bad, 'w', encoding='utf-8') as f:
         json.dump({'seek1': 'x', 'seek2': -5, 'sub_size': 500, 'ontop': 'weird', 'recent': ['a', 3],
@@ -2059,10 +2178,70 @@ def selftest(app, video, tmp, real_input):
     finally:
         srv.shutdown()
         srv.server_close()
+    if find_ffmpeg():  # 유튜브 라이브 처음부터 보기: 1초짜리 조각을 주는 가짜 유튜브로 (인터넷 없이)
+        import subprocess
+        for t, codec in (('v', ['-c:v', 'libx264', '-preset', 'ultrafast', '-g', str(round(fps))]), ('a', ['-c:a', 'aac'])):
+            subprocess.run([find_ffmpeg(), '-v', 'error', '-y', '-i', video, '-map', f'0:{t}:0', '-t', '14', *codec, '-f', 'hls', '-hls_time', '1',
+                            '-hls_list_size', '0', '-hls_segment_type', 'fmp4', '-hls_fmp4_init_filename', t + 'i.mp4', '-hls_segment_filename',
+                            t + '%d.m4s', t + '.m3u8'], cwd=tmp, creationflags=0x08000000)
+        tube = {'head': 7, 'down': False, 'cut': True}
+
+        class Tube(Quiet):
+            def do_GET(self):
+                if tube['down']:
+                    return self.send_error(503)
+                u = urllib.parse.urlparse(self.path)
+                n, t = int(dict(urllib.parse.parse_qsl(u.query)).get('sq', tube['head'])), u.path[1:]
+                body = b''.join(open(os.path.join(tmp, f), 'rb').read() for f in (t + 'i.mp4', f'{t}{n}.m4s'))
+                body = body[int(re.match(r'bytes=(\d+)-', self.headers['Range'])[1]):]
+                self.send_response(206)
+                self.send_header('X-Head-Seqnum', str(tube['head']))
+                if n % 2:  # 크기를 알려 줄 때도, 안 알려 줄 때도 있음
+                    self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                if t == 'v' and n == 3 and tube['cut']:  # 한 번은 보내다가 끊음
+                    tube['cut'], body = False, body[:len(body) // 2]
+                self.wfile.write(body)
+
+        class FakeLive(YtLive):
+            def look_up(self):
+                self.looked, self.expire, self.status, self.dur = time.time(), time.time() + 9e9, 'is_live', 1.0
+                self.src, self.title = {t: f'http://127.0.0.1:{yt.server_port}/{t}?x=1' for t in 'va'}, '시험 라이브, [괄호]=기호 50%'
+        yt = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Tube)
+        threading.Thread(target=yt.serve_forever, daemon=True).start()
+        link = 'https://www.youtube.com/watch?v=selftest'
+        lv = FakeLive(link)
+        ui(lambda: (setattr(app, 'loading', link), app.open_found(link, lv)), 0)
+        check(f'라이브 팝업 (조각 {lv.first}~{lv.last})', lambda: app.resume_dlg.winfo_exists() and app.resume_dlg.title() == '라이브 방송')
+        ui(lambda: app.resume_choose(True), 1)
+        p.pause = True
+        check(f'라이브 처음부터 (위치 {p.time_pos}, 길이 {p.duration}, {app.root.title()!r})',
+              lambda: p.time_pos < 0.1 and abs(p.duration - 9) < 0.5 and app.root.title().startswith(lv.title))
+        for k in 'fffd':
+            press(k, 0.5)
+        check(f'라이브에서 프레임 이동 → 2 (실제 {frame()})', frame() == 2)
+        tube['down'] = True
+        ui(lambda: p.command('seek', 5, 'absolute+exact'), 1.5)
+        tube['down'] = False
+        check('인터넷이 끊겼다 이어져도 찾던 장면으로', lambda: not p.seeking and abs(p.time_pos - 5) < 1 / fps)
+        tube['head'] = 11
+        time.sleep(2)
+        ui(app.go_live, 0)
+        check('실시간 버튼 → 새로 나온 분량까지 불러오고 재생',
+              lambda: (p.duration or 0) > 12 and (p.time_pos or 0) > 1.5 and not p.pause and not p.seeking and app.live_btn.cget('fg') == ACCENT)
+        out5 = os.path.join(tmp, '라이브 구간.mp4')
+        ui(lambda: app.start_export(lv.url, na / fps, nb / fps, True, out5), 0.2)
+        wait_export()
+        n5 = count_frames(out5) if os.path.isfile(out5) else 0
+        check(f'라이브에서 정확히 자르기 (전송이 한 번 끊긴 조각 포함) → {n5}프레임 (기대 {nb - na + 1})', n5 == nb - na + 1 and not tube['cut'])
+        yt.shutdown()
+        yt.server_close()
     app.q.put(('load', video))
     time.sleep(1.5)
     if app.resume_dlg is not None and app.resume_dlg.winfo_exists():
         ui(lambda: app.resume_choose(False), 0.8)
+    ui(app.go_live)
+    check('라이브가 아니면 실시간 버튼은 아무것도 안 바꿈', p.path == video and app.live_btn.cget('fg') == DIM)
 
     ui(lambda: app.set('end_action', 'next'))
     p.command('seek', -0.5, 'absolute+exact')
